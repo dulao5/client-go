@@ -274,7 +274,7 @@ func (s *replicaSelector) nextForReplicaReadMixed(req *tikvrpc.Request) {
 	if s.target != nil {
 		if s.isStaleRead {
 			isStaleRead := true
-			if s.attempts != 1 || (!s.target.store.IsLabelsMatch(s.option.labels) && s.target.peer.Id != s.region.GetLeaderPeerID()) {
+			if s.attempts != 1 || (!s.target.store.IsLabelsPrefixMatch(s.option.labels) && s.target.peer.Id != s.region.GetLeaderPeerID()) {
 				// retry or target replica's labels does not match and not leader
 				if strategy.canSendReplicaRead(s) {
 					// use replica read.
@@ -462,13 +462,25 @@ type storeSelectionScore int64
 
 const (
 	// The definition of the score is:
-	// MSB                                                                                                         LSB
-	// [unused bits][1 bit: NotSlow][1 bit: LabelMatches][1 bit: PreferLeader][1 bit: NormalPeer][1 bit: NotAttempted]
+	// MSB                                                                                                                LSB
+	// [unused bits][1 bit: NotSlow][4 bits: LabelMatchLevel][1 bit: PreferLeader][1 bit: NormalPeer][1 bit: NotAttempted]
+	//
+	// LabelMatchLevel is the number of leading match labels (ordered coarse to fine, e.g. zone, rack,
+	// host) that the store matches. With a single label it degenerates to the old 1-bit LabelMatches.
 	flagNotAttempted storeSelectionScore = 1 << iota
 	flagNormalPeer
 	flagPreferLeader
-	flagLabelMatches
+	flagLabelMatches // lowest bit of LabelMatchLevel, i.e. level 1
+	_
+	_
+	_
 	flagNotSlow
+)
+
+const (
+	labelMatchLevelShift = 3
+	labelMatchLevelMask  = storeSelectionScore(0xF) << labelMatchLevelShift
+	maxLabelMatchLevel   = 0xF
 )
 
 func (s storeSelectionScore) String() string {
@@ -485,8 +497,12 @@ func (s storeSelectionScore) String() string {
 	if (s & flagNotSlow) != 0 {
 		appendFactor("NotSlow")
 	}
-	if (s & flagLabelMatches) != 0 {
-		appendFactor("LableMatches")
+	if lvl := (s & labelMatchLevelMask) >> labelMatchLevelShift; lvl != 0 {
+		if lvl == 1 {
+			appendFactor("LableMatches")
+		} else {
+			appendFactor(fmt.Sprintf("LableMatchLevel%d", lvl))
+		}
 	}
 	if (s & flagPreferLeader) != 0 {
 		appendFactor("PreferLeader")
@@ -503,8 +519,15 @@ func (s storeSelectionScore) String() string {
 // calculateScore calculates the score of the replica.
 func (s *ReplicaSelectMixedStrategy) calculateScore(r *replica, isLeader bool) storeSelectionScore {
 	var score storeSelectionScore = 0
-	if r.store.IsStoreMatch(s.stores) && r.store.IsLabelsMatch(s.labels) {
-		score |= flagLabelMatches
+	if r.store.IsStoreMatch(s.stores) {
+		if len(s.labels) == 0 {
+			score |= flagLabelMatches
+		} else if lvl := r.store.LabelsMatchLevel(s.labels); lvl > 0 {
+			if lvl > maxLabelMatchLevel {
+				lvl = maxLabelMatchLevel
+			}
+			score |= storeSelectionScore(lvl) << labelMatchLevelShift
+		}
 	}
 	if isLeader {
 		if s.preferLeader {

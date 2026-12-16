@@ -4149,3 +4149,59 @@ func BenchmarkReplicaSelector(b *testing.B) {
 		sender.SendReqCtx(bo, req, loc.Region, client.ReadTimeoutShort, tikvrpc.TiKV)
 	}
 }
+
+func TestReplicaSelectorHierarchicalLabels(t *testing.T) {
+	s := new(testReplicaSelectorSuite)
+	s.SetupTest(t)
+	defer s.TearDownTest()
+
+	req := tikvrpc.NewReplicaReadRequest(tikvrpc.CmdGet, &kvrpcpb.GetRequest{Key: []byte("a")}, kv.ReplicaReadMixed, nil, kvrpcpb.Context{})
+	region, err := s.cache.LocateKey(s.bo, []byte("a"))
+	s.Nil(err)
+	selector, err := newReplicaSelector(s.cache, region.Region, req)
+	s.Nil(err)
+	rc := s.cache.GetCachedRegionWithRLock(region.Region)
+	leaderIdx := rc.getStore().workTiKVIdx
+	s.True(len(selector.replicas) >= 3)
+
+	zone := func(v string) *metapb.StoreLabel { return &metapb.StoreLabel{Key: "zone", Value: v} }
+	host := func(v string) *metapb.StoreLabel { return &metapb.StoreLabel{Key: "host", Value: v} }
+	// TiDB is in zone z1 / host h2.
+	matchLabels := []*metapb.StoreLabel{zone("z1"), host("h2")}
+
+	// leader: other zone; follower A: same zone, other host; follower B: same zone, same host.
+	var others []*replica
+	for i, r := range selector.replicas {
+		if AccessIndex(i) == leaderIdx {
+			r.store.labels = []*metapb.StoreLabel{zone("z2"), host("h3")}
+		} else {
+			others = append(others, r)
+		}
+	}
+	sameZone, sameHost := others[0], others[1]
+	sameZone.store.labels = []*metapb.StoreLabel{zone("z1"), host("h1")}
+	sameHost.store.labels = []*metapb.StoreLabel{zone("z1"), host("h2")}
+	defer func() {
+		for _, r := range selector.replicas {
+			r.store.labels = nil
+		}
+	}()
+
+	s.Equal(0, selector.replicas[leaderIdx].store.LabelsMatchLevel(matchLabels))
+	s.Equal(1, sameZone.store.LabelsMatchLevel(matchLabels))
+	s.Equal(2, sameHost.store.LabelsMatchLevel(matchLabels))
+	// a store in the same host name but another zone is not "closer".
+	s.Equal(0, (&Store{labels: []*metapb.StoreLabel{zone("z9"), host("h2")}}).LabelsMatchLevel(matchLabels))
+	s.True(sameZone.store.IsLabelsPrefixMatch(matchLabels))
+	s.False(selector.replicas[leaderIdx].store.IsLabelsPrefixMatch(matchLabels))
+
+	strategy := ReplicaSelectMixedStrategy{leaderIdx: leaderIdx, tryLeader: true, labels: matchLabels}
+	for i := 0; i < 20; i++ {
+		s.Equal(sameHost, strategy.next(selector))
+	}
+	// same-host store unavailable -> same-zone store, still not the cross-zone leader.
+	sameHost.attempts = 1
+	s.Equal(sameZone, strategy.next(selector))
+	sameZone.attempts = 1
+	s.Equal(selector.replicas[leaderIdx], strategy.next(selector))
+}
