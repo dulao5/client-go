@@ -382,6 +382,30 @@ func (s *Store) IsLabelsMatch(labels []*metapb.StoreLabel) bool {
 	return true
 }
 
+// LabelsMatchLevel returns how many of the leading target labels the store matches, in order.
+// The target labels are expected to be ordered from the coarsest topology level to the finest
+// one (e.g. zone, rack, host). A full match returns len(labels). Matching stops at the first
+// label that the store does not have, so a store in the same host but a different zone is not
+// treated as closer than a store in the same zone.
+func (s *Store) LabelsMatchLevel(labels []*metapb.StoreLabel) int {
+	currentLabels := s.GetLabels()
+	level := 0
+	for _, targetLabel := range labels {
+		if !isStoreContainLabel(currentLabels, targetLabel.Key, targetLabel.Value) {
+			break
+		}
+		level++
+	}
+	return level
+}
+
+// IsLabelsPrefixMatch returns whether the store matches at least the first (coarsest) target
+// label, or there is no target label. With a single zone label this is the same as
+// IsLabelsMatch; with zone+host labels it means "in the same zone".
+func (s *Store) IsLabelsPrefixMatch(labels []*metapb.StoreLabel) bool {
+	return len(labels) == 0 || s.LabelsMatchLevel(labels) > 0
+}
+
 // GetHealthStatus returns the health status of the store. This is exported for test purpose.
 func (s *Store) GetHealthStatus() *StoreHealthStatus {
 	return s.healthStatus
